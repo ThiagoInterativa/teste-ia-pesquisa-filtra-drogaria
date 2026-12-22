@@ -1,5 +1,4 @@
 import json
-import os
 import sqlite3
 import time
 import pandas as pd
@@ -137,6 +136,52 @@ def baixar_farmacias(
     )
 
 
+def buscar_farmacias_nominatim(cidade: str, uf: str, limite: int = 50) -> dict:
+    q = f"farmacia {cidade.strip()} {uf.strip().upper()}"
+    resp = requests.get(
+        "https://nominatim.openstreetmap.org/search",
+        params={
+            "q": q,
+            "format": "jsonv2",
+            "addressdetails": 1,
+            "limit": limite,
+        },
+        headers=HEADERS,
+        timeout=(8, 25),
+    )
+    resp.raise_for_status()
+    itens = resp.json()
+    if not isinstance(itens, list) or not itens:
+        raise RuntimeError("Nominatim não retornou farmácias para essa busca.")
+
+    elements = []
+    for idx, item in enumerate(itens):
+        addr = item.get("address") or {}
+        rua = addr.get("road") or ""
+        num = addr.get("house_number") or ""
+        bairro = addr.get("suburb") or addr.get("neighbourhood") or ""
+        partes_end = [p for p in [f"{rua} {num}".strip(), bairro] if p]
+        endereco = " - ".join(partes_end) or item.get("display_name", "")
+        nome = (
+            item.get("name")
+            or (item.get("display_name", "").split(",")[0])
+            or "Farmácia sem nome"
+        )
+
+        elements.append(
+            {
+                "id": -(100000 + idx),
+                "lat": float(item["lat"]),
+                "lon": float(item["lon"]),
+                "tags": {
+                    "name": nome,
+                    "addr:full": endereco,
+                },
+            }
+        )
+    return {"elements": elements}
+
+
 def salvar_no_banco(dados: dict, cidade: str, uf: str) -> int:
     conn = get_conn()
     salvos = 0
@@ -149,12 +194,20 @@ def salvar_no_banco(dados: dict, cidade: str, uf: str) -> int:
 
             rua = tags.get("addr:street", "") or ""
             num = tags.get("addr:housenumber", "") or ""
-            bairro = tags.get("addr:suburb", "") or tags.get("addr:neighbourhood", "") or ""
+            bairro = (
+                tags.get("addr:suburb", "") or tags.get("addr:neighbourhood", "") or ""
+            )
             partes_end = [p for p in [f"{rua} {num}".strip(), bairro] if p]
-            endereco = " - ".join(partes_end) if partes_end else (tags.get("addr:full", "") or "")
+            endereco = (
+                " - ".join(partes_end)
+                if partes_end
+                else (tags.get("addr:full", "") or "")
+            )
 
             nome = tags.get("name") or "Farmácia sem nome"
-            telefone = tags.get("phone") or tags.get("contact:phone") or "Não informado"
+            telefone = (
+                tags.get("phone") or tags.get("contact:phone") or "Não informado"
+            )
             horario = tags.get("opening_hours") or "Não informado"
 
             conn.execute(
@@ -186,7 +239,9 @@ def importar_df_no_banco(df: pd.DataFrame) -> int:
     with conn:
         for idx, row in df.iterrows():
             raw_id = row.get("id")
-            rec_id = int(raw_id) if pd.notna(raw_id) and str(raw_id).isdigit() else -(idx + 1)
+            rec_id = (
+                int(raw_id) if pd.notna(raw_id) and str(raw_id).isdigit() else -(idx + 1)
+            )
             conn.execute(
                 """
                 INSERT OR REPLACE INTO drogarias
@@ -243,9 +298,17 @@ def filtrar_drogarias(
             LIMIT ?
         """
         params = (
-            lat, lat, lng, lng,
-            cidade_param, uf_param,
-            lat, lat, lng, lng, delta_sq,
+            lat,
+            lat,
+            lng,
+            lng,
+            cidade_param,
+            uf_param,
+            lat,
+            lat,
+            lng,
+            lng,
+            delta_sq,
             limite,
         )
         rows = conn.execute(sql, params).fetchall()
@@ -322,22 +385,32 @@ except Exception as exc:
     st.stop()
 
 st.title("Fluxo de Drogarias: Banco Local → Filtro SQL → IA")
-st.caption("Etapas iniciais para popular o SQLite, filtrar por região e enviar apenas o recorte para a IA.")
+st.caption(
+    "Etapas iniciais para popular o SQLite, filtrar por região e enviar apenas o recorte para a IA."
+)
 
 with st.sidebar:
-    st.header("1. Preencher Banco (Overpass)")
+    st.header("1. Preencher Banco (Overpass + Nominatim)")
     cidade_setup = st.text_input("Cidade", value="Guarulhos")
     uf_setup = st.text_input("UF", value="SP", max_chars=2)
     usar_raio_download = st.checkbox("Usar fallback por raio (lat/lng)", value=True)
-    lat_dl = st.number_input("Lat base", value=-23.4543, format="%.6f", disabled=not usar_raio_download)
-    lng_dl = st.number_input("Lng base", value=-46.5337, format="%.6f", disabled=not usar_raio_download)
-    raio_dl = st.slider("Raio fallback (km)", 1.0, 10.0, 3.0, 0.5, disabled=not usar_raio_download)
+    lat_dl = st.number_input(
+        "Lat base", value=-23.4543, format="%.6f", disabled=not usar_raio_download
+    )
+    lng_dl = st.number_input(
+        "Lng base", value=-46.5337, format="%.6f", disabled=not usar_raio_download
+    )
+    raio_dl = st.slider(
+        "Raio fallback (km)", 1.0, 10.0, 3.0, 0.5, disabled=not usar_raio_download
+    )
 
     if st.button("Baixar e salvar no SQLite", use_container_width=True):
         if not cidade_setup.strip() or not uf_setup.strip():
             st.warning("Informe cidade e UF.")
         else:
-            with st.spinner(f"Consultando Overpass API para {cidade_setup}/{uf_setup}..."):
+            with st.spinner(
+                f"Consultando farmácias para {cidade_setup}/{uf_setup}..."
+            ):
                 try:
                     dados, logs_dl = baixar_farmacias(
                         cidade_setup,
@@ -347,23 +420,40 @@ with st.sidebar:
                         raio_km=raio_dl,
                     )
                     qtd = salvar_no_banco(dados, cidade_setup, uf_setup)
-                    st.success(f"{qtd} registros salvos em `{DB_PATH}`.")
+                    st.success(f"{qtd} registros salvos em `{DB_PATH}` (Overpass).")
                     if logs_dl:
-                        with st.expander("Logs de tentativas"):
+                        with st.expander("Logs de tentativas (Overpass)"):
                             st.code("\n".join(logs_dl[-5:]))
                 except Exception as e:
-                    st.error(str(e))
+                    try:
+                        dados_nom = buscar_farmacias_nominatim(cidade_setup, uf_setup)
+                        qtd = salvar_no_banco(dados_nom, cidade_setup, uf_setup)
+                        st.warning(
+                            f"Overpass fora do ar; fallback Nominatim salvou {qtd} registros em `{DB_PATH}`."
+                        )
+                        with st.expander("Ver erro do Overpass"):
+                            st.code(str(e))
+                    except Exception as e2:
+                        st.error(
+                            f"{e}\n\nFallback Nominatim também falhou: {e2}"
+                        )
 
     st.divider()
     st.subheader("Importar CSV/JSON (contingência)")
-    arquivo_up = st.file_uploader("Enviar drogarias (.csv ou .json)", type=["csv", "json"])
-    if arquivo_up is not None and st.button("Importar arquivo", use_container_width=True):
+    arquivo_up = st.file_uploader(
+        "Enviar drogarias (.csv ou .json)", type=["csv", "json"]
+    )
+    if arquivo_up is not None and st.button(
+        "Importar arquivo", use_container_width=True
+    ):
         try:
             if arquivo_up.name.endswith(".csv"):
                 df_up = pd.read_csv(arquivo_up)
             else:
                 raw = json.load(arquivo_up)
-                df_up = pd.DataFrame(raw.get("elements", raw) if isinstance(raw, dict) else raw)
+                df_up = pd.DataFrame(
+                    raw.get("elements", raw) if isinstance(raw, dict) else raw
+                )
             qtd_imp = importar_df_no_banco(df_up)
             st.success(f"{qtd_imp} registros importados para `{DB_PATH}`.")
         except Exception as e:
@@ -399,12 +489,25 @@ with col1:
     uf_filtro = st.text_input("UF do filtro", value=uf_setup, max_chars=2)
 with col2:
     bairro_filtro = st.text_input("Bairro / trecho do endereço (opcional)", value="")
-    limite_filtro = st.slider("Máximo de farmácias no recorte", min_value=1, max_value=20, value=8)
+    limite_filtro = st.slider(
+        "Máximo de farmácias no recorte", min_value=1, max_value=20, value=8
+    )
 with col3:
     usar_coords = st.checkbox("Filtrar por coordenadas (lat/lng)")
-    lat_filtro = st.number_input("Latitude", value=-23.4543, format="%.6f", disabled=not usar_coords)
-    lng_filtro = st.number_input("Longitude", value=-46.5337, format="%.6f", disabled=not usar_coords)
-    raio_filtro = st.slider("Raio (km)", min_value=0.5, max_value=15.0, value=3.0, step=0.5, disabled=not usar_coords)
+    lat_filtro = st.number_input(
+        "Latitude", value=-23.4543, format="%.6f", disabled=not usar_coords
+    )
+    lng_filtro = st.number_input(
+        "Longitude", value=-46.5337, format="%.6f", disabled=not usar_coords
+    )
+    raio_filtro = st.slider(
+        "Raio (km)",
+        min_value=0.5,
+        max_value=15.0,
+        value=3.0,
+        step=0.5,
+        disabled=not usar_coords,
+    )
 
 pergunta_usuario = st.text_area(
     "Mensagem / pergunta do usuário",
