@@ -1,5 +1,5 @@
-import hashlib
 import json
+import re
 import sqlite3
 import time
 import pandas as pd
@@ -12,11 +12,11 @@ DB_PATH = "drogarias.db"
 OVERPASS_ENDPOINTS = [
     "https://overpass-api.de/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
-    "https://overpass.openstreetmap.ru/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
 ]
 
 HEADERS = {
-    "User-Agent": "assistente-drogarias-streamlit/1.2 (contato@exemplo.com.br)",
+    "User-Agent": "assistente-drogarias-br/1.3 (contato@seudominio.com.br)",
     "Accept": "application/json, text/plain;q=0.9,*/*;q=0.8",
 }
 
@@ -48,252 +48,120 @@ def get_conn() -> sqlite3.Connection:
     return conn
 
 
-def _id_estavel(chave: str) -> int:
-    digest = hashlib.sha256(chave.encode("utf-8")).hexdigest()[:12]
-    return int(digest, 16) % (2**62)
-
-
-def _formatar_horario_places(opening_hours: dict | None) -> str:
-    if not isinstance(opening_hours, dict):
-        return "Não informado"
-    linhas = opening_hours.get("weekdayDescriptions") or []
-    if isinstance(linhas, list) and linhas:
-        return " | ".join(str(x) for x in linhas[:3])
-    if opening_hours.get("openNow") is True:
-        return "Aberta agora (horário detalhado indisponível)"
-    if opening_hours.get("openNow") is False:
-        return "Fechada agora"
-    return "Não informado"
-
-
-def buscar_farmacias_google_places(
-    cidade: str,
-    uf: str,
-    bairro: str = "",
-    lat: float | None = None,
-    lng: float | None = None,
-    raio_km: float = 3.0,
-    max_resultados: int = 20,
-) -> dict:
-    api_key = st.secrets.get("GOOGLE_MAPS_API_KEY", "")
-    if not api_key:
-        raise ValueError(
-            "Configure GOOGLE_MAPS_API_KEY em Settings > Secrets no Streamlit Cloud."
-        )
-
-    partes_busca = ["farmácia drogaria"]
-    if bairro.strip():
-        partes_busca.append(bairro.strip())
-    partes_busca.extend([cidade.strip(), uf.strip().upper()])
-    text_query = " ".join(partes_busca)
-
-    payload: dict = {
-        "textQuery": text_query,
-        "languageCode": "pt-BR",
-        "regionCode": "BR",
-        "includedType": "pharmacy",
-        "maxResultCount": max(1, min(int(max_resultados), 20)),
-    }
-
-    if lat is not None and lng is not None:
-        raio_m = float(max(500.0, min(raio_km * 1000.0, 50000.0)))
-        payload["locationBias"] = {
-            "circle": {
-                "center": {"latitude": float(lat), "longitude": float(lng)},
-                "radius": raio_m,
-            }
-        }
-
-    resp = requests.post(
-        "https://places.googleapis.com/v1/places:searchText",
-        json=payload,
-        headers={
-            "Content-Type": "application/json",
-            "X-Goog-Api-Key": api_key,
-            "X-Goog-FieldMask": (
-                "places.id,"
-                "places.displayName,"
-                "places.formattedAddress,"
-                "places.location,"
-                "places.nationalPhoneNumber,"
-                "places.internationalPhoneNumber,"
-                "places.regularOpeningHours,"
-                "places.currentOpeningHours"
-            ),
-        },
-        timeout=(8, 30),
+def extrair_telefone(tags: dict) -> str:
+    chaves = (
+        "phone",
+        "contact:phone",
+        "mobile",
+        "contact:mobile",
+        "contact:whatsapp",
+        "whatsapp",
     )
-    resp.raise_for_status()
-    data = resp.json()
-
-    elements = []
-    for place in data.get("places", []) or []:
-        loc = place.get("location") or {}
-        display = place.get("displayName") or {}
-        nome = display.get("text") or "Farmácia sem nome"
-        endereco = place.get("formattedAddress") or ""
-        telefone = (
-            place.get("nationalPhoneNumber")
-            or place.get("internationalPhoneNumber")
-            or "Não informado"
-        )
-        horario = _formatar_horario_places(
-            place.get("currentOpeningHours") or place.get("regularOpeningHours")
-        )
-        place_id = place.get("id") or f"{nome}|{endereco}"
-
-        elements.append(
-            {
-                "id": _id_estavel(f"gplaces:{place_id}"),
-                "lat": loc.get("latitude"),
-                "lon": loc.get("longitude"),
-                "tags": {
-                    "name": nome,
-                    "addr:full": endereco,
-                    "phone": telefone,
-                    "opening_hours": horario,
-                },
-            }
-        )
-
-    if not elements:
-        raise RuntimeError("Google Places não retornou farmácias para essa busca.")
-    return {"elements": elements}
+    encontrados: list[str] = []
+    for k in chaves:
+        val = tags.get(k)
+        if val:
+            for parte in re.split(r"[;,/]", str(val)):
+                limpo = parte.strip()
+                if limpo and limpo not in encontrados:
+                    encontrados.append(limpo)
+    return " / ".join(encontrados) if encontrados else "Não informado"
 
 
-def _post_overpass_json(query: str) -> tuple[dict | None, list[str]]:
+def _consultar_overpass(query: str) -> tuple[dict | None, list[str]]:
     erros: list[str] = []
-    for url in OVERPASS_ENDPOINTS:
+    for tentativa, url in enumerate(OVERPASS_ENDPOINTS, start=1):
         try:
             resp = requests.post(
                 url,
                 data={"data": query},
                 headers=HEADERS,
-                timeout=(8, 35),
+                timeout=(6, 28),
             )
-            body_preview = (resp.text or "").strip()[:160].replace("\n", " ")
-            if resp.status_code != 200:
-                erros.append(f"{url} -> HTTP {resp.status_code}: {body_preview}")
-                time.sleep(1.5)
+            trecho = (resp.text or "").strip()[:140].replace("\n", " ")
+            if resp.status_code in (429, 502, 503, 504):
+                erros.append(f"{url} -> HTTP {resp.status_code}: {trecho}")
+                time.sleep(1.5 * tentativa)
                 continue
+            resp.raise_for_status()
 
             try:
                 payload = resp.json()
             except ValueError as exc:
-                erros.append(f"{url} -> JSON inválido ({exc}): {body_preview}")
-                time.sleep(1.5)
+                erros.append(f"{url} -> JSON inválido ({exc}): {trecho}")
+                time.sleep(1.0)
                 continue
 
             if isinstance(payload, dict) and payload.get("elements"):
                 return payload, erros
-            erros.append(f"{url} -> 0 elementos retornados")
+            erros.append(f"{url} -> 0 elementos")
         except Exception as exc:
             erros.append(f"{url} -> {type(exc).__name__}: {exc}")
-        time.sleep(1.5)
+        time.sleep(1.0)
     return None, erros
 
 
-def baixar_farmacias(
+def baixar_farmacias_osm_br(
     cidade: str,
     uf: str,
     lat: float | None = None,
     lng: float | None = None,
     raio_km: float = 3.0,
+    apenas_com_telefone: bool = False,
 ) -> tuple[dict, list[str]]:
     cidade_limpa = cidade.strip().replace('"', "")
-    uf_limpa = uf.strip().upper().replace('"', "")
+    filtro_fone = (
+        '["phone"~".",i]'
+        if not apenas_com_telefone
+        else '(if:t["phone"] != "" || t["contact:phone"] != "" || t["contact:whatsapp"] != "")'
+    )
 
-    queries = [
-        f"""
-        [out:json][timeout:35];
-        area["name"="{cidade_limpa}"]["boundary"="administrative"]->.a;
-        (
-          node(area.a)["amenity"="pharmacy"];
-          way(area.a)["amenity"="pharmacy"];
-        );
-        out center;
-        """,
-        f"""
-        [out:json][timeout:35];
-        area["name"="{cidade_limpa}"]["admin_level"="8"]->.a;
-        (
-          node(area.a)["amenity"="pharmacy"];
-          way(area.a)["amenity"="pharmacy"];
-        );
-        out center;
-        """,
-    ]
+    queries: list[str] = []
 
     if lat is not None and lng is not None:
-        raio_m = int(max(500, min(raio_km * 1000, 15000)))
+        raio_m = int(max(500, min(raio_km * 1000, 10000)))
+        if apenas_com_telefone:
+            queries.append(
+                f"""
+                [out:json][timeout:25];
+                (
+                  nwr["amenity"="pharmacy"]["phone"](around:{raio_m},{lat},{lng});
+                  nwr["amenity"="pharmacy"]["contact:phone"](around:{raio_m},{lat},{lng});
+                  nwr["amenity"="pharmacy"]["contact:whatsapp"](around:{raio_m},{lat},{lng});
+                );
+                out center;
+                """
+            )
         queries.append(
             f"""
-            [out:json][timeout:35];
-            (
-              node["amenity"="pharmacy"](around:{raio_m},{lat},{lng});
-              way["amenity"="pharmacy"](around:{raio_m},{lat},{lng});
-            );
+            [out:json][timeout:25];
+            nwr["amenity"="pharmacy"](around:{raio_m},{lat},{lng});
+            out center;
+            """
+        )
+    else:
+        # Fallback por área apenas se não houver coordenadas
+        _ = filtro_fone
+        queries.append(
+            f"""
+            [out:json][timeout:30];
+            area["name"="{cidade_limpa}"]["boundary"="administrative"]["admin_level"~"8|9"]->.a;
+            nwr(area.a)["amenity"="pharmacy"];
             out center;
             """
         )
 
-    todos_erros: list[str] = []
+    logs: list[str] = []
     for q in queries:
-        payload, erros = _post_overpass_json(q)
-        todos_erros.extend(erros)
+        payload, erros = _consultar_overpass(q)
+        logs.extend(erros)
         if payload:
-            return payload, todos_erros
+            return payload, logs
 
     raise RuntimeError(
-        f"Overpass indisponível para {cidade_limpa}/{uf_limpa}:\n"
-        + "\n".join(todos_erros[-6:])
+        f"OSM/Overpass indisponível para {cidade_limpa}/{uf.strip().upper()}:\n"
+        + "\n".join(logs[-6:])
     )
-
-
-def buscar_farmacias_nominatim(cidade: str, uf: str, limite: int = 50) -> dict:
-    q = f"farmacia {cidade.strip()} {uf.strip().upper()}"
-    resp = requests.get(
-        "https://nominatim.openstreetmap.org/search",
-        params={
-            "q": q,
-            "format": "jsonv2",
-            "addressdetails": 1,
-            "limit": limite,
-        },
-        headers=HEADERS,
-        timeout=(8, 25),
-    )
-    resp.raise_for_status()
-    itens = resp.json()
-    if not isinstance(itens, list) or not itens:
-        raise RuntimeError("Nominatim não retornou farmácias para essa busca.")
-
-    elements = []
-    for idx, item in enumerate(itens):
-        addr = item.get("address") or {}
-        rua = addr.get("road") or ""
-        num = addr.get("house_number") or ""
-        bairro = addr.get("suburb") or addr.get("neighbourhood") or ""
-        partes_end = [p for p in [f"{rua} {num}".strip(), bairro] if p]
-        endereco = " - ".join(partes_end) or item.get("display_name", "")
-        nome = (
-            item.get("name")
-            or (item.get("display_name", "").split(",")[0])
-            or "Farmácia sem nome"
-        )
-
-        elements.append(
-            {
-                "id": -(100000 + idx),
-                "lat": float(item["lat"]),
-                "lon": float(item["lon"]),
-                "tags": {
-                    "name": nome,
-                    "addr:full": endereco,
-                },
-            }
-        )
-    return {"elements": elements}
 
 
 def salvar_no_banco(dados: dict, cidade: str, uf: str) -> int:
@@ -309,7 +177,9 @@ def salvar_no_banco(dados: dict, cidade: str, uf: str) -> int:
             rua = tags.get("addr:street", "") or ""
             num = tags.get("addr:housenumber", "") or ""
             bairro = (
-                tags.get("addr:suburb", "") or tags.get("addr:neighbourhood", "") or ""
+                tags.get("addr:suburb", "")
+                or tags.get("addr:neighbourhood", "")
+                or ""
             )
             partes_end = [p for p in [f"{rua} {num}".strip(), bairro] if p]
             endereco = (
@@ -319,10 +189,12 @@ def salvar_no_banco(dados: dict, cidade: str, uf: str) -> int:
             )
 
             nome = tags.get("name") or "Farmácia sem nome"
-            telefone = (
-                tags.get("phone") or tags.get("contact:phone") or "Não informado"
+            telefone = extrair_telefone(tags)
+            horario = (
+                tags.get("opening_hours")
+                or tags.get("opening_hours:covid19")
+                or "Não informado"
             )
-            horario = tags.get("opening_hours") or "Não informado"
 
             conn.execute(
                 """
@@ -387,15 +259,21 @@ def filtrar_drogarias(
     lng: float | None = None,
     raio_km: float = 3.0,
     limite: int = 10,
+    exigir_telefone: bool = False,
 ) -> list[tuple]:
     conn = get_conn()
     cidade_param = cidade.strip()
     uf_param = uf.strip().upper()
+    filtro_fone_sql = (
+        " AND telefone IS NOT NULL AND telefone != '' AND telefone != 'Não informado'"
+        if exigir_telefone
+        else ""
+    )
 
     if lat is not None and lng is not None:
         delta_deg = raio_km / 111.0
         delta_sq = delta_deg * delta_deg
-        sql = """
+        sql = f"""
             SELECT
                 nome,
                 endereco,
@@ -408,42 +286,37 @@ def filtrar_drogarias(
               AND LOWER(cidade) = LOWER(?)
               AND UPPER(uf) = ?
               AND ((lat - ?) * (lat - ?) + (lng - ?) * (lng - ?)) < ?
+              {filtro_fone_sql}
             ORDER BY dist_km ASC
             LIMIT ?
         """
         params = (
-            lat,
-            lat,
-            lng,
-            lng,
-            cidade_param,
-            uf_param,
-            lat,
-            lat,
-            lng,
-            lng,
-            delta_sq,
+            lat, lat, lng, lng,
+            cidade_param, uf_param,
+            lat, lat, lng, lng, delta_sq,
             limite,
         )
         rows = conn.execute(sql, params).fetchall()
     elif bairro.strip():
-        sql = """
+        sql = f"""
             SELECT nome, endereco, telefone, horario, NULL AS dist_km
             FROM drogarias
             WHERE LOWER(cidade) = LOWER(?)
               AND UPPER(uf) = ?
               AND LOWER(endereco) LIKE LOWER(?)
+              {filtro_fone_sql}
             LIMIT ?
         """
         rows = conn.execute(
             sql, (cidade_param, uf_param, f"%{bairro.strip()}%", limite)
         ).fetchall()
     else:
-        sql = """
+        sql = f"""
             SELECT nome, endereco, telefone, horario, NULL AS dist_km
             FROM drogarias
             WHERE LOWER(cidade) = LOWER(?)
               AND UPPER(uf) = ?
+              {filtro_fone_sql}
             LIMIT ?
         """
         rows = conn.execute(sql, (cidade_param, uf_param, limite)).fetchall()
@@ -490,7 +363,7 @@ def chamar_gemini(prompt: str, modelo: str) -> str:
 
 
 # --- Interface Streamlit ---
-st.set_page_config(page_title="Drogarias: SQLite + Filtro + IA", layout="wide")
+st.set_page_config(page_title="Drogarias: OSM + SQLite + IA", layout="wide")
 
 try:
     get_conn()
@@ -498,114 +371,56 @@ except Exception as exc:
     st.error(f"Falha ao inicializar SQLite: {exc}")
     st.stop()
 
-st.title("Fluxo de Drogarias: Banco Local → Filtro SQL → IA")
-st.caption(
-    "Etapas iniciais para popular o SQLite, filtrar por região e enviar apenas o recorte para a IA."
-)
+st.title("Fluxo de Drogarias: OpenStreetMap → SQLite → IA")
 
 with st.sidebar:
-    st.header("1. Preencher Banco")
-    fonte_dados = st.selectbox(
-        "Fonte de coleta",
-        options=[
-            "Google Places API (telefone + horário)",
-            "Overpass + fallback Nominatim",
-        ],
-        index=0,
-    )
+    st.header("1. Coletar via OSM (Overpass)")
     cidade_setup = st.text_input("Cidade", value="Guarulhos")
     uf_setup = st.text_input("UF", value="SP", max_chars=2)
-    bairro_setup = st.text_input("Bairro para busca (opcional)", value="")
-    max_places = st.slider("Máximo na coleta (Google Places)", 5, 20, 20)
+    usar_raio_coleta = st.checkbox("Coletar por raio (recomendado)", value=True)
+    lat_coleta = st.number_input("Latitude", value=-23.4543, format="%.6f", disabled=not usar_raio_coleta)
+    lng_coleta = st.number_input("Longitude", value=-46.5337, format="%.6f", disabled=not usar_raio_coleta)
+    raio_coleta = st.slider("Raio (km)", 1.0, 10.0, 3.0, 0.5, disabled=not usar_raio_coleta)
+    apenas_fone_coleta = st.checkbox("Priorizar apenas com telefone no OSM", value=True)
 
-    usar_raio_download = st.checkbox("Usar centro/raio na coleta", value=True)
-    lat_dl = st.number_input(
-        "Lat base", value=-23.4543, format="%.6f", disabled=not usar_raio_download
-    )
-    lng_dl = st.number_input(
-        "Lng base", value=-46.5337, format="%.6f", disabled=not usar_raio_download
-    )
-    raio_dl = st.slider(
-        "Raio coleta (km)", 1.0, 15.0, 3.0, 0.5, disabled=not usar_raio_download
-    )
-
-    if st.button("Baixar e salvar no SQLite", use_container_width=True):
+    if st.button("Baixar do OSM e salvar", use_container_width=True):
         if not cidade_setup.strip() or not uf_setup.strip():
             st.warning("Informe cidade e UF.")
         else:
-            with st.spinner(
-                f"Consultando farmácias para {cidade_setup}/{uf_setup}..."
-            ):
-                if fonte_dados.startswith("Google Places"):
-                    try:
-                        dados_gp = buscar_farmacias_google_places(
-                            cidade=cidade_setup,
-                            uf=uf_setup,
-                            bairro=bairro_setup,
-                            lat=lat_dl if usar_raio_download else None,
-                            lng=lng_dl if usar_raio_download else None,
-                            raio_km=raio_dl,
-                            max_resultados=max_places,
-                        )
-                        qtd = salvar_no_banco(dados_gp, cidade_setup, uf_setup)
-                        st.success(
-                            f"{qtd} registros salvos em `{DB_PATH}` (Google Places, com telefone)."
-                        )
-                    except Exception as e_gp:
-                        st.error(f"Google Places falhou: {e_gp}")
-                else:
-                    try:
-                        dados, logs_dl = baixar_farmacias(
-                            cidade_setup,
-                            uf_setup,
-                            lat=lat_dl if usar_raio_download else None,
-                            lng=lng_dl if usar_raio_download else None,
-                            raio_km=raio_dl,
-                        )
-                        qtd = salvar_no_banco(dados, cidade_setup, uf_setup)
-                        st.success(f"{qtd} registros salvos em `{DB_PATH}` (Overpass).")
-                        if logs_dl:
-                            with st.expander("Logs de tentativas (Overpass)"):
-                                st.code("\n".join(logs_dl[-5:]))
-                    except Exception as e:
-                        try:
-                            dados_nom = buscar_farmacias_nominatim(
-                                cidade_setup, uf_setup
-                            )
-                            qtd = salvar_no_banco(dados_nom, cidade_setup, uf_setup)
-                            st.warning(
-                                f"Overpass fora do ar; fallback Nominatim salvou {qtd} registros em `{DB_PATH}`."
-                            )
-                            with st.expander("Ver erro do Overpass"):
-                                st.code(str(e))
-                        except Exception as e2:
-                            st.error(
-                                f"{e}\n\nFallback Nominatim também falhou: {e2}"
-                            )
+            with st.spinner("Consultando Overpass API..."):
+                try:
+                    dados, logs = baixar_farmacias_osm_br(
+                        cidade=cidade_setup,
+                        uf=uf_setup,
+                        lat=lat_coleta if usar_raio_coleta else None,
+                        lng=lng_coleta if usar_raio_coleta else None,
+                        raio_km=raio_coleta,
+                        apenas_com_telefone=apenas_fone_coleta,
+                    )
+                    qtd = salvar_no_banco(dados, cidade_setup, uf_setup)
+                    st.success(f"{qtd} registros salvos em `{DB_PATH}`.")
+                    if logs:
+                        with st.expander("Logs de tentativas"):
+                            st.code("\n".join(logs[-5:]))
+                except Exception as e:
+                    st.error(str(e))
 
     st.divider()
-    st.subheader("Importar CSV/JSON (contingência)")
-    arquivo_up = st.file_uploader(
-        "Enviar drogarias (.csv ou .json)", type=["csv", "json"]
-    )
-    if arquivo_up is not None and st.button(
-        "Importar arquivo", use_container_width=True
-    ):
+    st.subheader("Importar CSV/JSON")
+    arquivo_up = st.file_uploader("Enviar (.csv ou .json)", type=["csv", "json"])
+    if arquivo_up is not None and st.button("Importar arquivo", use_container_width=True):
         try:
             if arquivo_up.name.endswith(".csv"):
                 df_up = pd.read_csv(arquivo_up)
             else:
                 raw = json.load(arquivo_up)
-                df_up = pd.DataFrame(
-                    raw.get("elements", raw) if isinstance(raw, dict) else raw
-                )
+                df_up = pd.DataFrame(raw.get("elements", raw) if isinstance(raw, dict) else raw)
             qtd_imp = importar_df_no_banco(df_up)
-            st.success(f"{qtd_imp} registros importados para `{DB_PATH}`.")
+            st.success(f"{qtd_imp} registros importados.")
         except Exception as e:
             st.error(f"Erro ao importar: {e}")
 
     st.divider()
-    st.header("Configuração da IA")
     modelo_ia = st.selectbox(
         "Modelo Gemini",
         options=["gemini-2.5-flash", "gemini-2.5-flash-lite"],
@@ -614,48 +429,30 @@ with st.sidebar:
 
     conn_info = get_conn()
     total_db = conn_info.execute("SELECT COUNT(*) FROM drogarias").fetchone()[0]
-    resumo_cidades = conn_info.execute(
-        "SELECT cidade, uf, COUNT(*) AS total FROM drogarias GROUP BY cidade, uf ORDER BY total DESC"
-    ).fetchall()
+    com_fone_db = conn_info.execute(
+        "SELECT COUNT(*) FROM drogarias WHERE telefone IS NOT NULL AND telefone != '' AND telefone != 'Não informado'"
+    ).fetchone()[0]
     conn_info.close()
+    st.metric("Total no banco", total_db)
+    st.metric("Com telefone", com_fone_db)
 
-    st.metric("Total no banco local", total_db)
-    if resumo_cidades:
-        st.dataframe(
-            pd.DataFrame(resumo_cidades, columns=["Cidade", "UF", "Qtd"]),
-            hide_index=True,
-            use_container_width=True,
-        )
-
-st.subheader("2. Filtrar Região e Gerar Recorte")
+st.subheader("2. Filtrar e Gerar Recorte")
 col1, col2, col3 = st.columns(3)
 with col1:
     cidade_filtro = st.text_input("Cidade do filtro", value=cidade_setup)
     uf_filtro = st.text_input("UF do filtro", value=uf_setup, max_chars=2)
 with col2:
-    bairro_filtro = st.text_input("Bairro / trecho do endereço (opcional)", value="")
-    limite_filtro = st.slider(
-        "Máximo de farmácias no recorte", min_value=1, max_value=20, value=8
-    )
+    bairro_filtro = st.text_input("Bairro / trecho do endereço", value="")
+    limite_filtro = st.slider("Máximo de farmácias no recorte", 1, 20, 8)
 with col3:
-    usar_coords = st.checkbox("Filtrar por coordenadas (lat/lng)")
-    lat_filtro = st.number_input(
-        "Latitude", value=-23.4543, format="%.6f", disabled=not usar_coords
-    )
-    lng_filtro = st.number_input(
-        "Longitude", value=-46.5337, format="%.6f", disabled=not usar_coords
-    )
-    raio_filtro = st.slider(
-        "Raio (km)",
-        min_value=0.5,
-        max_value=15.0,
-        value=3.0,
-        step=0.5,
-        disabled=not usar_coords,
-    )
+    exigir_fone_filtro = st.checkbox("Exigir telefone no recorte", value=True)
+    usar_coords = st.checkbox("Filtrar por coordenadas")
+    lat_filtro = st.number_input("Latitude", value=-23.4543, format="%.6f", disabled=not usar_coords)
+    lng_filtro = st.number_input("Longitude", value=-46.5337, format="%.6f", disabled=not usar_coords)
+    raio_filtro = st.slider("Raio (km)", 0.5, 15.0, 3.0, 0.5, disabled=not usar_coords)
 
 pergunta_usuario = st.text_area(
-    "Mensagem / pergunta do usuário",
+    "Pergunta do usuário",
     value="Tem farmácia aberta agora ou por perto com telefone?",
     height=80,
 )
@@ -669,14 +466,13 @@ if st.button("Filtrar e gerar saída para a IA", type="primary"):
         lng=lng_filtro if usar_coords else None,
         raio_km=raio_filtro,
         limite=limite_filtro,
+        exigir_telefone=exigir_fone_filtro,
     )
     texto_recorte, prompt_final = montar_recorte_e_prompt(pergunta_usuario, resultados)
     st.session_state["ultimo_prompt"] = prompt_final
-    st.session_state["ultimo_recorte"] = texto_recorte
     st.session_state["ultimos_resultados"] = resultados
 
 if "ultimo_prompt" in st.session_state:
-    st.markdown("### Recorte gerado pelo sistema (enviado à IA)")
     if st.session_state["ultimos_resultados"]:
         df_res = pd.DataFrame(
             st.session_state["ultimos_resultados"],
@@ -684,15 +480,14 @@ if "ultimo_prompt" in st.session_state:
         )
         st.dataframe(df_res, hide_index=True, use_container_width=True)
 
-    with st.expander("Ver prompt completo montado pelo sistema", expanded=True):
+    with st.expander("Ver prompt montado", expanded=True):
         st.code(st.session_state["ultimo_prompt"], language="text")
 
-    st.subheader("3. Enviar o recorte para a IA")
     if st.button("Enviar para a IA agora"):
-        with st.spinner("Consultando a IA com o recorte filtrado..."):
+        with st.spinner("Consultando Gemini..."):
             try:
-                resposta_ia = chamar_gemini(st.session_state["ultimo_prompt"], modelo_ia)
+                resposta = chamar_gemini(st.session_state["ultimo_prompt"], modelo_ia)
                 st.markdown("### Resposta da IA")
-                st.write(resposta_ia)
+                st.write(resposta)
             except Exception as e:
                 st.error(str(e))
