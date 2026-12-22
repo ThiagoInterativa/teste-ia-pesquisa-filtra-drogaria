@@ -176,9 +176,10 @@ def baixar_farmacias_osm_br(
     )
 
 
-def salvar_no_banco(dados: dict, cidade: str, uf: str) -> int:
+def salvar_no_banco(dados: dict, cidade: str, uf: str, bairro: str = "") -> int:
     conn = get_conn()
     salvos = 0
+    bairro_limpo = bairro.strip()
     with conn:
         for item in dados.get("elements", []):
             tags = item.get("tags", {}) or {}
@@ -188,12 +189,13 @@ def salvar_no_banco(dados: dict, cidade: str, uf: str) -> int:
 
             rua = tags.get("addr:street", "") or ""
             num = tags.get("addr:housenumber", "") or ""
-            bairro = (
+            bairro_tag = (
                 tags.get("addr:suburb", "")
                 or tags.get("addr:neighbourhood", "")
+                or bairro_limpo
                 or ""
             )
-            partes_end = [p for p in [f"{rua} {num}".strip(), bairro] if p]
+            partes_end = [p for p in [f"{rua} {num}".strip(), bairro_tag] if p]
             endereco = (
                 " - ".join(partes_end)
                 if partes_end
@@ -276,11 +278,13 @@ def filtrar_drogarias(
     conn = get_conn()
     cidade_param = cidade.strip()
     uf_param = uf.strip().upper()
+    bairro_param = bairro.strip()
     filtro_fone_sql = (
         " AND telefone IS NOT NULL AND telefone != '' AND telefone != 'Não informado'"
         if exigir_telefone
         else ""
     )
+    filtro_bairro_sql = " AND LOWER(endereco) LIKE LOWER(?)" if bairro_param else ""
 
     if lat is not None and lng is not None:
         delta_deg = raio_km / 111.0
@@ -298,18 +302,21 @@ def filtrar_drogarias(
               AND LOWER(cidade) = LOWER(?)
               AND UPPER(uf) = ?
               AND ((lat - ?) * (lat - ?) + (lng - ?) * (lng - ?)) < ?
+              {filtro_bairro_sql}
               {filtro_fone_sql}
             ORDER BY dist_km ASC
             LIMIT ?
         """
-        params = (
+        params = [
             lat, lat, lng, lng,
             cidade_param, uf_param,
             lat, lat, lng, lng, delta_sq,
-            limite,
-        )
-        rows = conn.execute(sql, params).fetchall()
-    elif bairro.strip():
+        ]
+        if bairro_param:
+            params.append(f"%{bairro_param}%")
+        params.append(limite)
+        rows = conn.execute(sql, tuple(params)).fetchall()
+    elif bairro_param:
         sql = f"""
             SELECT nome, endereco, telefone, horario, NULL AS dist_km
             FROM drogarias
@@ -320,7 +327,7 @@ def filtrar_drogarias(
             LIMIT ?
         """
         rows = conn.execute(
-            sql, (cidade_param, uf_param, f"%{bairro.strip()}%", limite)
+            sql, (cidade_param, uf_param, f"%{bairro_param}%", limite)
         ).fetchall()
     else:
         sql = f"""
@@ -389,6 +396,7 @@ with st.sidebar:
     st.header("1. Coletar via OSM (Overpass)")
     cidade_setup = st.text_input("Cidade", value="Guarulhos")
     uf_setup = st.text_input("UF", value="SP", max_chars=2)
+    bairro_setup = st.text_input("Bairro", value="")
     usar_raio_coleta = st.checkbox("Coletar por raio (recomendado)", value=True)
 
     cidade_norm = _normalizar_cidade(cidade_setup)
@@ -420,7 +428,7 @@ with st.sidebar:
                         raio_km=raio_coleta,
                         apenas_com_telefone=apenas_fone_coleta,
                     )
-                    qtd = salvar_no_banco(dados, cidade_setup, uf_setup)
+                    qtd = salvar_no_banco(dados, cidade_setup, uf_setup, bairro=bairro_setup)
                     st.success(f"{qtd} registros salvos em `{DB_PATH}`.")
                     if logs:
                         with st.expander("Logs de tentativas"):
@@ -465,7 +473,7 @@ with col1:
     cidade_filtro = st.text_input("Cidade do filtro", value=cidade_setup)
     uf_filtro = st.text_input("UF do filtro", value=uf_setup, max_chars=2)
 with col2:
-    bairro_filtro = st.text_input("Bairro / trecho do endereço", value="")
+    bairro_filtro = st.text_input("Bairro / trecho do endereço", value=bairro_setup)
     limite_filtro = st.slider("Máximo de farmácias no recorte", 1, 20, 8)
 with col3:
     exigir_fone_filtro = st.checkbox("Exigir telefone no recorte", value=True)
