@@ -406,7 +406,7 @@ except Exception as exc:
     st.error(f"Falha ao inicializar SQLite: {exc}")
     st.stop()
 
-st.title("Fluxo de Drogarias: OpenStreetMap → SQLite → IA")
+st.title("Pesquisa e filtro de Drogarias com IA")
 
 with st.sidebar:
     st.header("1. Coletar via OSM (Overpass)")
