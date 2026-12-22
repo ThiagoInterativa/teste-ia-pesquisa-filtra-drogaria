@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sqlite3
 import time
@@ -15,7 +16,7 @@ OVERPASS_ENDPOINTS = [
 ]
 
 HEADERS = {
-    "User-Agent": "assistente-drogarias-streamlit/1.1 (contato@exemplo.com.br)",
+    "User-Agent": "assistente-drogarias-streamlit/1.2 (contato@exemplo.com.br)",
     "Accept": "application/json, text/plain;q=0.9,*/*;q=0.8",
 }
 
@@ -45,6 +46,119 @@ def get_conn() -> sqlite3.Connection:
     )
     conn.commit()
     return conn
+
+
+def _id_estavel(chave: str) -> int:
+    digest = hashlib.sha256(chave.encode("utf-8")).hexdigest()[:12]
+    return int(digest, 16) % (2**62)
+
+
+def _formatar_horario_places(opening_hours: dict | None) -> str:
+    if not isinstance(opening_hours, dict):
+        return "Não informado"
+    linhas = opening_hours.get("weekdayDescriptions") or []
+    if isinstance(linhas, list) and linhas:
+        return " | ".join(str(x) for x in linhas[:3])
+    if opening_hours.get("openNow") is True:
+        return "Aberta agora (horário detalhado indisponível)"
+    if opening_hours.get("openNow") is False:
+        return "Fechada agora"
+    return "Não informado"
+
+
+def buscar_farmacias_google_places(
+    cidade: str,
+    uf: str,
+    bairro: str = "",
+    lat: float | None = None,
+    lng: float | None = None,
+    raio_km: float = 3.0,
+    max_resultados: int = 20,
+) -> dict:
+    api_key = st.secrets.get("GOOGLE_MAPS_API_KEY", "")
+    if not api_key:
+        raise ValueError(
+            "Configure GOOGLE_MAPS_API_KEY em Settings > Secrets no Streamlit Cloud."
+        )
+
+    partes_busca = ["farmácia drogaria"]
+    if bairro.strip():
+        partes_busca.append(bairro.strip())
+    partes_busca.extend([cidade.strip(), uf.strip().upper()])
+    text_query = " ".join(partes_busca)
+
+    payload: dict = {
+        "textQuery": text_query,
+        "languageCode": "pt-BR",
+        "regionCode": "BR",
+        "includedType": "pharmacy",
+        "maxResultCount": max(1, min(int(max_resultados), 20)),
+    }
+
+    if lat is not None and lng is not None:
+        raio_m = float(max(500.0, min(raio_km * 1000.0, 50000.0)))
+        payload["locationBias"] = {
+            "circle": {
+                "center": {"latitude": float(lat), "longitude": float(lng)},
+                "radius": raio_m,
+            }
+        }
+
+    resp = requests.post(
+        "https://places.googleapis.com/v1/places:searchText",
+        json=payload,
+        headers={
+            "Content-Type": "application/json",
+            "X-Goog-Api-Key": api_key,
+            "X-Goog-FieldMask": (
+                "places.id,"
+                "places.displayName,"
+                "places.formattedAddress,"
+                "places.location,"
+                "places.nationalPhoneNumber,"
+                "places.internationalPhoneNumber,"
+                "places.regularOpeningHours,"
+                "places.currentOpeningHours"
+            ),
+        },
+        timeout=(8, 30),
+    )
+    resp.raise_for_status()
+    data = resp.json()
+
+    elements = []
+    for place in data.get("places", []) or []:
+        loc = place.get("location") or {}
+        display = place.get("displayName") or {}
+        nome = display.get("text") or "Farmácia sem nome"
+        endereco = place.get("formattedAddress") or ""
+        telefone = (
+            place.get("nationalPhoneNumber")
+            or place.get("internationalPhoneNumber")
+            or "Não informado"
+        )
+        horario = _formatar_horario_places(
+            place.get("currentOpeningHours") or place.get("regularOpeningHours")
+        )
+        place_id = place.get("id") or f"{nome}|{endereco}"
+
+        elements.append(
+            {
+                "id": _id_estavel(f"gplaces:{place_id}"),
+                "lat": loc.get("latitude"),
+                "lon": loc.get("longitude"),
+                "tags": {
+                    "name": nome,
+                    "addr:full": endereco,
+                    "phone": telefone,
+                    "opening_hours": horario,
+                },
+            }
+        )
+
+    if not elements:
+        raise RuntimeError("Google Places não retornou farmácias para essa busca.")
+    return {"elements": elements}
 
 
 def _post_overpass_json(query: str) -> tuple[dict | None, list[str]]:
@@ -390,10 +504,21 @@ st.caption(
 )
 
 with st.sidebar:
-    st.header("1. Preencher Banco (Overpass + Nominatim)")
+    st.header("1. Preencher Banco")
+    fonte_dados = st.selectbox(
+        "Fonte de coleta",
+        options=[
+            "Google Places API (telefone + horário)",
+            "Overpass + fallback Nominatim",
+        ],
+        index=0,
+    )
     cidade_setup = st.text_input("Cidade", value="Guarulhos")
     uf_setup = st.text_input("UF", value="SP", max_chars=2)
-    usar_raio_download = st.checkbox("Usar fallback por raio (lat/lng)", value=True)
+    bairro_setup = st.text_input("Bairro para busca (opcional)", value="")
+    max_places = st.slider("Máximo na coleta (Google Places)", 5, 20, 20)
+
+    usar_raio_download = st.checkbox("Usar centro/raio na coleta", value=True)
     lat_dl = st.number_input(
         "Lat base", value=-23.4543, format="%.6f", disabled=not usar_raio_download
     )
@@ -401,7 +526,7 @@ with st.sidebar:
         "Lng base", value=-46.5337, format="%.6f", disabled=not usar_raio_download
     )
     raio_dl = st.slider(
-        "Raio fallback (km)", 1.0, 10.0, 3.0, 0.5, disabled=not usar_raio_download
+        "Raio coleta (km)", 1.0, 15.0, 3.0, 0.5, disabled=not usar_raio_download
     )
 
     if st.button("Baixar e salvar no SQLite", use_container_width=True):
@@ -411,32 +536,52 @@ with st.sidebar:
             with st.spinner(
                 f"Consultando farmácias para {cidade_setup}/{uf_setup}..."
             ):
-                try:
-                    dados, logs_dl = baixar_farmacias(
-                        cidade_setup,
-                        uf_setup,
-                        lat=lat_dl if usar_raio_download else None,
-                        lng=lng_dl if usar_raio_download else None,
-                        raio_km=raio_dl,
-                    )
-                    qtd = salvar_no_banco(dados, cidade_setup, uf_setup)
-                    st.success(f"{qtd} registros salvos em `{DB_PATH}` (Overpass).")
-                    if logs_dl:
-                        with st.expander("Logs de tentativas (Overpass)"):
-                            st.code("\n".join(logs_dl[-5:]))
-                except Exception as e:
+                if fonte_dados.startswith("Google Places"):
                     try:
-                        dados_nom = buscar_farmacias_nominatim(cidade_setup, uf_setup)
-                        qtd = salvar_no_banco(dados_nom, cidade_setup, uf_setup)
-                        st.warning(
-                            f"Overpass fora do ar; fallback Nominatim salvou {qtd} registros em `{DB_PATH}`."
+                        dados_gp = buscar_farmacias_google_places(
+                            cidade=cidade_setup,
+                            uf=uf_setup,
+                            bairro=bairro_setup,
+                            lat=lat_dl if usar_raio_download else None,
+                            lng=lng_dl if usar_raio_download else None,
+                            raio_km=raio_dl,
+                            max_resultados=max_places,
                         )
-                        with st.expander("Ver erro do Overpass"):
-                            st.code(str(e))
-                    except Exception as e2:
-                        st.error(
-                            f"{e}\n\nFallback Nominatim também falhou: {e2}"
+                        qtd = salvar_no_banco(dados_gp, cidade_setup, uf_setup)
+                        st.success(
+                            f"{qtd} registros salvos em `{DB_PATH}` (Google Places, com telefone)."
                         )
+                    except Exception as e_gp:
+                        st.error(f"Google Places falhou: {e_gp}")
+                else:
+                    try:
+                        dados, logs_dl = baixar_farmacias(
+                            cidade_setup,
+                            uf_setup,
+                            lat=lat_dl if usar_raio_download else None,
+                            lng=lng_dl if usar_raio_download else None,
+                            raio_km=raio_dl,
+                        )
+                        qtd = salvar_no_banco(dados, cidade_setup, uf_setup)
+                        st.success(f"{qtd} registros salvos em `{DB_PATH}` (Overpass).")
+                        if logs_dl:
+                            with st.expander("Logs de tentativas (Overpass)"):
+                                st.code("\n".join(logs_dl[-5:]))
+                    except Exception as e:
+                        try:
+                            dados_nom = buscar_farmacias_nominatim(
+                                cidade_setup, uf_setup
+                            )
+                            qtd = salvar_no_banco(dados_nom, cidade_setup, uf_setup)
+                            st.warning(
+                                f"Overpass fora do ar; fallback Nominatim salvou {qtd} registros em `{DB_PATH}`."
+                            )
+                            with st.expander("Ver erro do Overpass"):
+                                st.code(str(e))
+                        except Exception as e2:
+                            st.error(
+                                f"{e}\n\nFallback Nominatim também falhou: {e2}"
+                            )
 
     st.divider()
     st.subheader("Importar CSV/JSON (contingência)")
