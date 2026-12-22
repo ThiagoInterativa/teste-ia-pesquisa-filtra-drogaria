@@ -2,12 +2,19 @@ import json
 import re
 import sqlite3
 import time
+import unicodedata
 import pandas as pd
 import requests
 import streamlit as st
 from google import genai
 
 DB_PATH = "drogarias.db"
+
+COORDENADAS_CIDADES = {
+    "guarulhos": (-23.4543, -46.5337),
+    "sao paulo": (-23.5505, -46.6333),
+    "campinas": (-22.9099, -47.0626),
+}
 
 OVERPASS_ENDPOINTS = [
     "https://overpass-api.de/api/interpreter",
@@ -19,6 +26,12 @@ HEADERS = {
     "User-Agent": "assistente-drogarias-br/1.3 (contato@seudominio.com.br)",
     "Accept": "application/json, text/plain;q=0.9,*/*;q=0.8",
 }
+
+
+def _normalizar_cidade(nome: str) -> str:
+    sem_acento = unicodedata.normalize("NFKD", nome or "")
+    sem_acento = "".join(c for c in sem_acento if not unicodedata.combining(c))
+    return " ".join(sem_acento.lower().strip().split())
 
 
 def get_conn() -> sqlite3.Connection:
@@ -140,7 +153,6 @@ def baixar_farmacias_osm_br(
             """
         )
     else:
-        # Fallback por área apenas se não houver coordenadas
         _ = filtro_fone
         queries.append(
             f"""
@@ -378,8 +390,19 @@ with st.sidebar:
     cidade_setup = st.text_input("Cidade", value="Guarulhos")
     uf_setup = st.text_input("UF", value="SP", max_chars=2)
     usar_raio_coleta = st.checkbox("Coletar por raio (recomendado)", value=True)
-    lat_coleta = st.number_input("Latitude", value=-23.4543, format="%.6f", disabled=not usar_raio_coleta)
-    lng_coleta = st.number_input("Longitude", value=-46.5337, format="%.6f", disabled=not usar_raio_coleta)
+
+    cidade_norm = _normalizar_cidade(cidade_setup)
+    if st.session_state.get("_ultima_cidade_coleta") != cidade_norm:
+        st.session_state["_ultima_cidade_coleta"] = cidade_norm
+        if cidade_norm in COORDENADAS_CIDADES:
+            lat_padrao, lng_padrao = COORDENADAS_CIDADES[cidade_norm]
+            st.session_state["lat_coleta"] = lat_padrao
+            st.session_state["lng_coleta"] = lng_padrao
+    st.session_state.setdefault("lat_coleta", -23.4543)
+    st.session_state.setdefault("lng_coleta", -46.5337)
+
+    lat_coleta = st.number_input("Latitude", format="%.6f", key="lat_coleta", disabled=not usar_raio_coleta)
+    lng_coleta = st.number_input("Longitude", format="%.6f", key="lng_coleta", disabled=not usar_raio_coleta)
     raio_coleta = st.slider("Raio (km)", 1.0, 10.0, 3.0, 0.5, disabled=not usar_raio_coleta)
     apenas_fone_coleta = st.checkbox("Priorizar apenas com telefone no OSM", value=True)
 
