@@ -117,12 +117,14 @@ def _consultar_overpass(query: str) -> tuple[dict | None, list[str]]:
 def baixar_farmacias_osm_br(
     cidade: str,
     uf: str,
+    bairro: str = "",
     lat: float | None = None,
     lng: float | None = None,
     raio_km: float = 3.0,
     apenas_com_telefone: bool = False,
 ) -> tuple[dict, list[str]]:
     cidade_limpa = cidade.strip().replace('"', "")
+    bairro_limpo = bairro.strip().replace('"', "")
     filtro_fone = (
         '["phone"~".",i]'
         if not apenas_com_telefone
@@ -154,6 +156,20 @@ def baixar_farmacias_osm_br(
         )
     else:
         _ = filtro_fone
+        if bairro_limpo:
+            queries.append(
+                f"""
+                [out:json][timeout:30];
+                area["name"="{cidade_limpa}"]["boundary"="administrative"]["admin_level"~"8|9"]->.cidade;
+                (
+                  area(area.cidade)["name"~"{bairro_limpo}",i]->.bairro;
+                  nwr(area.bairro)["amenity"="pharmacy"];
+                  nwr(area.cidade)["amenity"="pharmacy"]["addr:suburb"~"{bairro_limpo}",i];
+                  nwr(area.cidade)["amenity"="pharmacy"]["addr:neighbourhood"~"{bairro_limpo}",i];
+                );
+                out center;
+                """
+            )
         queries.append(
             f"""
             [out:json][timeout:30];
@@ -397,7 +413,12 @@ with st.sidebar:
     cidade_setup = st.text_input("Cidade", value="Guarulhos")
     uf_setup = st.text_input("UF", value="SP", max_chars=2)
     bairro_setup = st.text_input("Bairro", value="")
-    usar_raio_coleta = st.checkbox("Coletar por raio (recomendado)", value=True)
+    modo_coleta_osm = st.radio(
+        "Modo de coleta no OSM",
+        options=["Por raio (recomendado)", "Por bairro"],
+        index=0,
+    )
+    usar_raio_coleta = modo_coleta_osm == "Por raio (recomendado)"
 
     cidade_norm = _normalizar_cidade(cidade_setup)
     if st.session_state.get("_ultima_cidade_coleta") != cidade_norm:
@@ -417,12 +438,15 @@ with st.sidebar:
     if st.button("Baixar do OSM e salvar", use_container_width=True):
         if not cidade_setup.strip() or not uf_setup.strip():
             st.warning("Informe cidade e UF.")
+        elif not usar_raio_coleta and not bairro_setup.strip():
+            st.warning("Informe o bairro para coletar por bairro.")
         else:
             with st.spinner("Consultando Overpass API..."):
                 try:
                     dados, logs = baixar_farmacias_osm_br(
                         cidade=cidade_setup,
                         uf=uf_setup,
+                        bairro=bairro_setup if not usar_raio_coleta else "",
                         lat=lat_coleta if usar_raio_coleta else None,
                         lng=lng_coleta if usar_raio_coleta else None,
                         raio_km=raio_coleta,
